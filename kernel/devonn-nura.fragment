@@ -1,0 +1,27 @@
+# Kernel configuration delta applied on top of stock Android 12 GKI 5.10.218
+# (AOSP kernel/common commit 124993efd06e) to support Nura/postmarketOS + systemd
+# while preserving 0 KMI CRC mismatches across all 367 stock MediaTek/Motorola .ko modules.
+
+CONFIG_LOCALVERSION="-android12-9-nura"
+
+# Required for Linux initramfs/systemd device nodes and VT/DRM console
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_UEVENT_HELPER=y
+CONFIG_UEVENT_HELPER_PATH=""
+CONFIG_VT=y
+CONFIG_VT_CONSOLE=y
+CONFIG_VT_CONSOLE_SLEEP=y
+CONFIG_HW_CONSOLE=y
+CONFIG_DUMMY_CONSOLE=y
+CONFIG_DUMMY_CONSOLE_COLUMNS=80
+CONFIG_DUMMY_CONSOLE_ROWS=25
+CONFIG_CONSOLE_TRANSLATIONS=y
+
+# Helpful for Wayland/userspace shared DMA buffers
+CONFIG_UDMABUF=y
+
+# Use ThinLTO (faster local builds, identical KMI CRCs) and export all kernel symbols
+# CONFIG_LTO_CLANG_FULL is not set
+CONFIG_LTO_CLANG_THIN=y
+# CONFIG_TRIM_UNUSED_KSYMS is not set

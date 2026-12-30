@@ -1,0 +1,25 @@
+maintainer="Nura devonn port <devonn@nura.eco>"
+pkgname=firmware-motorola-devonn
+pkgver=20260128
+pkgrel=0
+pkgdesc="Firmware for Motorola Moto G Power 5G 2023 (devonn)"
+url="https://nura.eco"
+arch="aarch64"
+license="proprietary"
+options="!check !strip !archcheck !tracedeps pmb:cross-native"
+source="devonn-firmware.tar.gz"
+builddir="$srcdir/firmware"
+
+package() {
+	mkdir -p "$pkgdir/usr/lib/firmware"
+	cp -a "$builddir"/. "$pkgdir/usr/lib/firmware/"
+	find "$pkgdir/usr/lib/firmware" -type f -exec chmod 0644 {} +
+
+	# Stock MediaTek/Motorola kernel drivers look in /vendor/firmware via firmware_class.path
+	mkdir -p "$pkgdir/vendor"
+	ln -s /usr/lib/firmware "$pkgdir/vendor/firmware"
+}
+
+sha512sums="
+62b3e543c479c6a6364e182464a1cc20b208812f850ba1926237aabf58809caa91783cdead76c4df51d55220a97f00647bd519952ae346b9e289f45dbb51dacb  devonn-firmware.tar.gz
+"

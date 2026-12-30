@@ -1,0 +1,8 @@
+enable devonn-battery.service
+enable devonn-sensor-proxy.service
+enable devonn-wmt.service
+enable devonn-bt-hci.service
+enable devonn-gps.service
+enable bluetooth.service
+disable iio-sensor-proxy.service
+disable nftables.service

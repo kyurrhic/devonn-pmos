@@ -1,0 +1,14 @@
+[Unit]
+Description=Motorola devonn Battery Fuel Gauge Daemon
+DefaultDependencies=no
+After=sysinit.target
+Before=upower.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/devonn-battery
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=sysinit.target

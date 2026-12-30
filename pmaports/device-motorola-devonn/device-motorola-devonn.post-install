@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# Mask conflicting generic sensor proxy & unsupported GKI nftables unit
+mkdir -p /etc/systemd/system
+ln -sf /dev/null /etc/systemd/system/iio-sensor-proxy.service
+ln -sf /dev/null /etc/systemd/system/nftables.service
+
+# Ensure KWin DRM dumb-buffer / modifier settings are present in /etc/environment
+if [ -f /etc/environment ]; then
+	grep -q '^KWIN_DRM_DEVICES=' /etc/environment || echo 'KWIN_DRM_DEVICES=/dev/dri/card0' >> /etc/environment
+	grep -q '^KWIN_DRM_USE_MODIFIERS=' /etc/environment || echo 'KWIN_DRM_USE_MODIFIERS=0' >> /etc/environment
+	grep -q '^WLR_RENDERER_ALLOW_SOFTWARE=' /etc/environment || echo 'WLR_RENDERER_ALLOW_SOFTWARE=1' >> /etc/environment
+	grep -q '^GSK_RENDERER=' /etc/environment || echo 'GSK_RENDERER=cairo' >> /etc/environment
+fi
+
+# Enable BlueZ controller AutoEnable on boot
+if [ -f /etc/bluetooth/main.conf ]; then
+	sed -i 's/^#AutoEnable=.*/AutoEnable=true/' /etc/bluetooth/main.conf 2>/dev/null || true
+fi
+
+exit 0

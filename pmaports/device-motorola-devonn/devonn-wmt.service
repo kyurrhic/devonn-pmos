@@ -1,0 +1,13 @@
+[Unit]
+Description=Motorola devonn MediaTek ConnSys WMT Firmware & Wi-Fi Daemon
+After=systemd-modules-load.service
+Before=NetworkManager.service wpa_supplicant.service bluetooth.service devonn-bt-hci.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/devonn-wmt-init /usr/lib/firmware
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

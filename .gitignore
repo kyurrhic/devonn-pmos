@@ -1,0 +1,34 @@
+# Proprietary stock firmware packages & extracted images (regenerate via scripts/extract-stock-blobs.sh)
+*.zip
+*.img
+*.raw
+*.lz4
+fw-*/
+unpacked/
+vendor-blobs/
+stock-fw-boot/
+
+# Local device dumps, partition backups, and debug pstore logs
+device-info/
+
+# Build directories, downloaded upstream kernel source & AOSP Clang toolchain
+build/
+src/
+toolchain/
+
+# Generated binary / proprietary tarballs & kernel binaries inside pmaports/
+# (regenerated reproducibly by scripts/extract-stock-blobs.sh & scripts/build-kernel.sh)
+pmaports/firmware-motorola-devonn/devonn-firmware.tar.gz
+pmaports/linux-motorola-devonn/devonn-vendor-modules.tar.gz
+pmaports/linux-motorola-devonn/vmlinuz-devonn
+pmaports/linux-motorola-devonn/mt6855-motorola-devonn.dtb
+pmaports/linux-motorola-devonn/modules.builtin
+pmaports/linux-motorola-devonn/modules.builtin.modinfo
+
+# Python & OS scratch files
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*~
+.DS_Store

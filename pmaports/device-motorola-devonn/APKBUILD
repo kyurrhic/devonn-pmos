@@ -1,0 +1,199 @@
+maintainer="Nura devonn port <devonn@nura.eco>"
+pkgname=device-motorola-devonn
+pkgdesc="Motorola Moto G Power 5G (2023)"
+pkgver=1
+pkgrel=15
+url="https://nura.eco"
+license="MIT"
+arch="aarch64"
+options="!check !archcheck"
+depends="
+	alsa-ucm-conf
+	alsa-utils
+	android-tools
+	bluez
+	device-mapper
+	firmware-motorola-devonn
+	linux-motorola-devonn
+	postmarketos-base
+	py3-gobject3
+	python3
+"
+makedepends="devicepkg-dev"
+install="$pkgname.post-install $pkgname.post-upgrade"
+source="
+	deviceinfo
+	kernel-cmdline.conf
+	modules-initfs
+	initfs-hook.sh
+	initfs-modprobe.conf
+	10-device-motorola-devonn.files
+	10-devonn-unl0kr.conf
+	10-devonn-gki.conf
+	50-devonn-env.conf
+	50-devonn-env.sh
+	80-device-motorola-devonn.preset
+	powerdevilrc
+	devonn-modules.conf
+	devonn-blacklist.conf
+	99-devonn.rules
+	mt6855-mt6369.conf
+	HiFi.conf
+	devonn-battery.c
+	devonn-battery.service
+	devonn-flashlight.c
+	devonn-sensors.c
+	devonn-sensor-proxy
+	devonn-sensor-proxy.service
+	devonn-wmt-init.c
+	devonn-wmt.service
+	devonn-bt-hci.c
+	devonn-bt-hci.service
+	devonn-bionic-shim.c
+	devonn-gpsd
+	devonn-gps
+	devonn-gps.service
+	50-devonn-gps.conf
+	devonn-camera-probe.c
+"
+
+build() {
+	mkdir -p "$builddir"
+	devicepkg_build $startdir $pkgname
+	${CC:-gcc} $CFLAGS $LDFLAGS -O2 -Wall -o "$builddir"/devonn-battery "$srcdir"/devonn-battery.c
+	${CC:-gcc} $CFLAGS $LDFLAGS -O2 -Wall -o "$builddir"/devonn-flashlight "$srcdir"/devonn-flashlight.c
+	${CC:-gcc} $CFLAGS $LDFLAGS -O2 -Wall -o "$builddir"/devonn-sensors "$srcdir"/devonn-sensors.c
+	${CC:-gcc} $CFLAGS $LDFLAGS -O2 -Wall -o "$builddir"/devonn-wmt-init "$srcdir"/devonn-wmt-init.c -lpthread
+	${CC:-gcc} $CFLAGS $LDFLAGS -O2 -Wall -o "$builddir"/devonn-bt-hci "$srcdir"/devonn-bt-hci.c
+	${CC:-gcc} $CFLAGS $LDFLAGS -O2 -Wall -o "$builddir"/devonn-camera-probe "$srcdir"/devonn-camera-probe.c
+	${CC:-gcc} -shared -fPIC -O2 -Wall -ffreestanding -nostdlib \
+		-Wl,--allow-shlib-undefined -Wl,--hash-style=both \
+		-Wl,-soname,libdevonn_bionic_shim.so \
+		-o "$builddir"/libdevonn_bionic_shim.so "$srcdir"/devonn-bionic-shim.c
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+
+	# Hardware helper daemons & CLI utilities
+	install -Dm755 "$builddir"/devonn-battery "$pkgdir"/usr/bin/devonn-battery
+	install -Dm755 "$builddir"/devonn-flashlight "$pkgdir"/usr/bin/devonn-flashlight
+	install -Dm755 "$builddir"/devonn-sensors "$pkgdir"/usr/bin/devonn-sensors
+	install -Dm755 "$srcdir"/devonn-sensor-proxy "$pkgdir"/usr/bin/devonn-sensor-proxy
+	install -Dm755 "$builddir"/devonn-wmt-init "$pkgdir"/usr/bin/devonn-wmt-init
+	install -Dm755 "$builddir"/devonn-bt-hci "$pkgdir"/usr/bin/devonn-bt-hci
+	install -Dm755 "$builddir"/devonn-camera-probe "$pkgdir"/usr/bin/devonn-camera-probe
+	install -Dm755 "$builddir"/libdevonn_bionic_shim.so \
+		"$pkgdir"/usr/lib/devonn/libdevonn_bionic_shim.so
+	install -Dm755 "$srcdir"/devonn-gpsd "$pkgdir"/usr/bin/devonn-gpsd
+	install -Dm755 "$srcdir"/devonn-gps "$pkgdir"/usr/bin/devonn-gps
+	install -Dm644 "$srcdir"/50-devonn-gps.conf \
+		"$pkgdir"/etc/geoclue/conf.d/50-devonn-gps.conf
+
+	# Initramfs & module loading configuration
+	install -Dm644 "$srcdir"/initfs-modprobe.conf \
+		"$pkgdir"/usr/share/devonn/initfs-modprobe.conf
+	install -Dm644 "$srcdir"/10-device-motorola-devonn.files \
+		"$pkgdir"/usr/share/mkinitfs/files/10-device-motorola-devonn.files
+	install -Dm644 "$srcdir"/10-devonn-unl0kr.conf \
+		"$pkgdir"/usr/share/unl0kr/unl0kr.conf.d/10-devonn-unl0kr.conf
+	install -Dm644 "$srcdir"/devonn-modules.conf \
+		"$pkgdir"/usr/lib/modules-load.d/devonn.conf
+	install -Dm644 "$srcdir"/devonn-blacklist.conf \
+		"$pkgdir"/usr/lib/modprobe.d/devonn-blacklist.conf
+	install -Dm644 "$srcdir"/99-devonn.rules \
+		"$pkgdir"/usr/lib/udev/rules.d/99-devonn.rules
+
+	# Desktop display, KWin DRM dumb-buffer env, PowerDevil DPMS policy, & GKI systemd drop-ins
+	install -Dm644 "$srcdir"/10-devonn-gki.conf \
+		"$pkgdir"/usr/lib/systemd/system/service.d/10-devonn-gki.conf
+	install -Dm644 "$srcdir"/10-devonn-gki.conf \
+		"$pkgdir"/usr/lib/systemd/user/service.d/10-devonn-gki.conf
+	install -Dm644 "$srcdir"/50-devonn-env.conf \
+		"$pkgdir"/usr/lib/environment.d/50-devonn.conf
+	install -Dm644 "$srcdir"/50-devonn-env.sh \
+		"$pkgdir"/etc/profile.d/50-devonn.sh
+	install -Dm644 "$srcdir"/powerdevilrc \
+		"$pkgdir"/etc/xdg/powerdevilrc
+
+	# Systemd services, preset, & default target activation symlinks
+	install -Dm644 "$srcdir"/80-device-motorola-devonn.preset \
+		"$pkgdir"/usr/lib/systemd/system-preset/80-device-motorola-devonn.preset
+	install -Dm644 "$srcdir"/devonn-battery.service \
+		"$pkgdir"/usr/lib/systemd/system/devonn-battery.service
+	install -Dm644 "$srcdir"/devonn-sensor-proxy.service \
+		"$pkgdir"/usr/lib/systemd/system/devonn-sensor-proxy.service
+	install -Dm644 "$srcdir"/devonn-wmt.service \
+		"$pkgdir"/usr/lib/systemd/system/devonn-wmt.service
+	install -Dm644 "$srcdir"/devonn-bt-hci.service \
+		"$pkgdir"/usr/lib/systemd/system/devonn-bt-hci.service
+	install -Dm644 "$srcdir"/devonn-gps.service \
+		"$pkgdir"/usr/lib/systemd/system/devonn-gps.service
+
+	mkdir -p "$pkgdir"/usr/lib/systemd/system/sysinit.target.wants \
+		"$pkgdir"/usr/lib/systemd/system/multi-user.target.wants
+	ln -s ../devonn-battery.service \
+		"$pkgdir"/usr/lib/systemd/system/sysinit.target.wants/devonn-battery.service
+	ln -s ../devonn-sensor-proxy.service \
+		"$pkgdir"/usr/lib/systemd/system/multi-user.target.wants/devonn-sensor-proxy.service
+	ln -s devonn-sensor-proxy.service \
+		"$pkgdir"/usr/lib/systemd/system/dbus-net.hadess.SensorProxy.service
+	ln -s ../devonn-wmt.service \
+		"$pkgdir"/usr/lib/systemd/system/multi-user.target.wants/devonn-wmt.service
+	ln -s ../devonn-bt-hci.service \
+		"$pkgdir"/usr/lib/systemd/system/multi-user.target.wants/devonn-bt-hci.service
+	ln -s ../devonn-gps.service \
+		"$pkgdir"/usr/lib/systemd/system/multi-user.target.wants/devonn-gps.service
+	ln -s ../bluetooth.service \
+		"$pkgdir"/usr/lib/systemd/system/multi-user.target.wants/bluetooth.service
+
+	# ALSA UCM2 (both mt6855-mt6369 card name and mt6855_mt6369 driver name)
+	install -Dm644 "$srcdir"/mt6855-mt6369.conf \
+		"$pkgdir"/usr/share/alsa/ucm2/Motorola/devonn/mt6855-mt6369.conf
+	install -Dm644 "$srcdir"/HiFi.conf \
+		"$pkgdir"/usr/share/alsa/ucm2/Motorola/devonn/HiFi.conf
+	mkdir -p "$pkgdir"/usr/share/alsa/ucm2/conf.d/mt6855-mt6369 \
+		"$pkgdir"/usr/share/alsa/ucm2/conf.d/mt6855_mt6369
+	ln -s ../../Motorola/devonn/mt6855-mt6369.conf \
+		"$pkgdir"/usr/share/alsa/ucm2/conf.d/mt6855-mt6369/mt6855-mt6369.conf
+	ln -s ../../Motorola/devonn/mt6855-mt6369.conf \
+		"$pkgdir"/usr/share/alsa/ucm2/conf.d/mt6855_mt6369/mt6855-mt6369.conf
+	ln -s ../../Motorola/devonn/mt6855-mt6369.conf \
+		"$pkgdir"/usr/share/alsa/ucm2/conf.d/mt6855_mt6369/mt6855_mt6369.conf
+}
+
+sha512sums="
+783a47cb4c55807985a33fd00bf0f44ef40470c53b568c4baa4f0e26125f0f14605e03fb3d0f9d9bffa7f972beff13773d5f7524cd148a3a2c0bcdb4a91cd278  deviceinfo
+9b0d4cb00f5d91a92d52da2770fc7111cdf7a60ed38a1cfe909baee62b24df09389ba90f584698e869f37f6a3a9032a50b279fdbc71ad661ed6bcdd45efdf817  kernel-cmdline.conf
+899248c5dc30a392f97622a3a3da970ec5cc4b4b9f636806a0309789f8bfe83710989b36a27af0715168bc86b50de46436fa4c09a4f2eece7d4fec3b7a078920  modules-initfs
+211c8cc6766a7d20ee67a36e812229caf8d708d4b54a04de8b68c58c6e40cfb9e99ed0eb04565b449224b2412a2a8aa924061051d17fdbac3628345f690e9668  initfs-hook.sh
+5515880056e75c0aeeec66688cd38d6fe4cf410bd65d94e227f7a19ed2f1c4df7842e9dd4d4e01890f05fb2d9464e62e191210eab06ba092a603ed7d766a2173  initfs-modprobe.conf
+f9a908a34efa465267f2674774004c240b53f5d19dd0ad0a03880b9016f7a8255b5aa2ebf260ae6fc3d27acfa2d66e241e2e2db8fe2017d0755456201bf050ac  10-device-motorola-devonn.files
+1363806ae1d3a32a257c337fc8fcadae17eb82439db59154248051bc900c66242c22f1db0a7895b16830c6b4b0ff1def6ba2d3d780d36e81531244c81639c545  10-devonn-unl0kr.conf
+9108e91669b89b90e76df1153aa18ccbfd950cd7f29e7cdf2de2c788c2e56f4d46a7735fba52862e39148ab291cd2fc9c5878310a238b9556d05e9d036a55d59  10-devonn-gki.conf
+68a6ede35411b56e3c0703c934cdc2fc750a86750e0f495b67d27ce723167014307a30caecffc522f443be815066066ec2302f3254f610c0e8554134d3bb9f87  50-devonn-env.conf
+0344919d73141a4081df86c89c578286e61f4fe345fd63f288dc4a9780b240c59723e2f44b4ca8f9802150a387fdd12c11801c1cc92e88854c6a7e81071cfa64  50-devonn-env.sh
+d4da62416f019d9471c15651a8de802aab54de7f2575c22457ee404173ac5b91510ffeef23b6dfb43cda6fdb159bc5ca41734bd904ea380aeb5a6e6dda288662  80-device-motorola-devonn.preset
+7023eb5d03c4c82811b590d6e052f4b80d02254b92c42123c5930f58e3db7c35e222133b54577a8f704591f8020a5e7def9124237d0037ecb64a0894db96b9c5  powerdevilrc
+2e29e45c71848aa17e6ea42b3778958ef19655d8fd682402063175133a51566c9b5757203be307f8423d0918a2fe0e5ade53fe0403ad5f58bcbfeca16a1a91ad  devonn-modules.conf
+e4abcdaba112f0f9b059cf0ea92cc07d5df996437c2f9b1a773905dd51bf1c8da3ffd052173438e8db114d94b8b3f29d35a4ce92c394b4635eae4c0474c84b24  devonn-blacklist.conf
+bdd9ccd7af6d8cd861163a96158765dfd19289e52099bc1ab4b6aba3ae1e3306d3672c1caf7db2e2320212ea4ae28d0c6c50ec0dfeaf9438fd6f134741a0b463  99-devonn.rules
+833d37f7723ecfa39d59589c70a737c635ea766da64a12da0b11e4c974537010fb4840b4a445f50fab2642290eacfb7b0a30da1f6df0f023328e56f32fa67f6f  mt6855-mt6369.conf
+2e3ca407499aa0c9987379ff521c6d4ea3abaa9d97e39adb87af33cb69f9d7d1f50ea5f0a9e26c7f8e8a939eade3d56f77187d7908240658fada6881dcdea77c  HiFi.conf
+1b95f36b7091d03dfdd4a5f926093aaf24cec49e6f232f4bd2057a1321e54df2c59e4e3a20812d32fa97e6c8f1c83511736bb17e088cfd17c0acdb3204dfd96c  devonn-battery.c
+64fd728e2fcb94ff60bfae770125663a11085acda4c1ee4983968a29ea019804ff607009fda99d5291edfa8395f57ed2abf33dbc208aa75ff48eaf78551e9b27  devonn-battery.service
+dfdf3ff5c2a1931b7dd939017aac014df03050f9e3c01456812f00bfe4aa16ebc1488a60c1224e2fc79332fbdc3b68b6dc200c75091a94d7b6a4da796e6c09df  devonn-flashlight.c
+a1f404f76cc3bf0e7b39f4f5ece03956c45ec489fc9deb6bbecaf1701637417ab1cd511dbfc0e28c4d72be031b582e3f1a09ffe93310b9b0bea9ab3a746fb3bc  devonn-sensors.c
+b3d4d8cb5d66a19469440b2fc7c6e09ca188330168e9b8e1e34e03077c149a6dba694817208228bea3d040a530dd35003a5df5702a7fcede4d5c22b737207932  devonn-sensor-proxy
+70b9f4d75bcc30da99d8718e7ebea43e3c33b0af5b410e174a659e471c8c61137eb72a2921af434eb80a3e1cab0bd905c8948972aaeba427d1ecbd9fe9610b9d  devonn-sensor-proxy.service
+19e228438f2315408c6486fbc0825e13b3db8c11f8f46e2e33d323a5d0917e6756a4145cea98b426b559d1e4f6bda25259f419b64de226bb1cadfa275df3a7e1  devonn-wmt-init.c
+3c45ecaebddba568989c200bd48044a068140d5b041f308ad8b632000d71eafa024cd2019671aeccfb20237ceed933a535690de940612fe87aab8738ea49fe26  devonn-wmt.service
+be8d46a828304fd7408beedf20e06781a7349fed9f8dc4b5308ca1b86dfbe3507be3882e34dc2c62bef9574ac674a638e10c524a0399a5c58e065bdb3d3d9aae  devonn-bt-hci.c
+0f22f2154cd3b30f6328deb2deacc1d5db0718938d192abe39c492fd0df11df7834eac7caf808a997da82c9abd1489569db9c354937d66756eb4bb0103b89965  devonn-bt-hci.service
+85f356bf9825d7ccf94b9fddb1abc0e4312c21208400e8e53cca5aa44808d15eaf2cd111ef7e3c62f1be41399f8f1db425dcb1443cb25b40dad3cfcb0cafcf9b  devonn-bionic-shim.c
+59ceb970325c53f6beb84add7f228fda3d9f16ca91d89a43244e9a099ee0460cdd72bfc60f2ba8657184a738cdb62e18e264477af404e402d8878dd82ce11775  devonn-gpsd
+0df1d3d82b7404f08ee344f27273d1784874ebbe7d239908843ea03bbb1f9c3999a6bdbe2f1648b30f344c57372219adf9695337d270f1f45c211eedf145b79d  devonn-gps
+09a078ba9a2eaff11468abad217a091c1b0edb3bb34d774c346bdddfc4b6fcbed9308374bd4e77b934d85103cb3a4d59b9f6e671afec30a246d246ac58626f20  devonn-gps.service
+599d91d9a337abd469c4519ec02c52aa755d117cc2789d8e6de45862778f783a000c7ade106b24e73095c5f00495dc4cd2ac17fa77b72cfa99a02991d4d56111  50-devonn-gps.conf
+8215e3cd6a4914b18477fcf36601bfbb43c8dfd56afbc332ab7338310e0d85085adde33902ff7fbe997946864566ad1934c582e5d58d3d57251201c50782fe3a  devonn-camera-probe.c
+"

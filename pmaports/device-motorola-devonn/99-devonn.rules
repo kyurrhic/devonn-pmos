@@ -1,0 +1,26 @@
+# Unbind GKI dummy_udc/dummy_hcd so musb-hdrc is the sole UDC for usb-signaller
+ACTION=="add", SUBSYSTEM=="udc", KERNEL=="dummy_udc.0", RUN+="/bin/sh -c 'echo dummy_udc.0 > /sys/bus/platform/drivers/dummy_udc/unbind 2>/dev/null; echo dummy_hcd.0 > /sys/bus/platform/drivers/dummy_hcd/unbind 2>/dev/null'"
+
+# Disable /dev/udmabuf so Mesa llvmpipe uses mediatek-drm dumb buffers cleanly
+KERNEL=="udmabuf", MODE="0000"
+
+# DRM & input device permissions
+SUBSYSTEM=="drm", KERNEL=="card*", GROUP="video", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*", GROUP="input", MODE="0660"
+
+# Backlight control for unprivileged desktop users + safe initial brightness
+ACTION=="add", SUBSYSTEM=="backlight", KERNEL=="aw99703-bl", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"
+
+# Haptics (AW862x vibrator)
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="vibrator", RUN+="/bin/chgrp input /sys/class/leds/%k/activate /sys/class/leds/%k/duration /sys/class/leds/%k/brightness /sys/class/leds/%k/state", RUN+="/bin/chmod g+w /sys/class/leds/%k/activate /sys/class/leds/%k/duration /sys/class/leds/%k/brightness /sys/class/leds/%k/state"
+
+# Camera flash / torch (AW36515) & camera sensor hardware probe device
+KERNEL=="flashlight", GROUP="video", MODE="0660"
+ACTION=="add", SUBSYSTEM=="flashlight_core", KERNEL=="flashlight", RUN+="/bin/chgrp video /sys/class/flashlight_core/flashlight/flashlight_torch /sys/class/flashlight_core/flashlight/flashlight_strobe", RUN+="/bin/chmod g+w /sys/class/flashlight_core/flashlight/flashlight_torch /sys/class/flashlight_core/flashlight/flashlight_strobe"
+KERNEL=="kd_camera_hw", GROUP="video", MODE="0660"
+
+# MediaTek SCP Sensor Hub
+KERNEL=="hf_manager", GROUP="plugdev", MODE="0666"
+
+# Ignore dormant MediaTek cellular ccmni dummy interfaces in NetworkManager
+SUBSYSTEM=="net", KERNEL=="ccmni*", ENV{NM_UNMANAGED}="1"

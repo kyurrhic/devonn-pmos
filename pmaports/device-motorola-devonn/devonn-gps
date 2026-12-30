@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""
+devonn-gps: CLI utility for Motorola Moto G Power 5G 2023 GNSS (devonn-gpsd).
+
+Usage:
+  devonn-gps status           Show GNSS daemon & fix telemetry
+  devonn-gps monitor          Stream live sanitized NMEA-0183 sentences (wakes GNSS RF)
+  devonn-gps raw              Stream raw NMEA + MediaTek $PMTK telemetry
+  devonn-gps fix [seconds]    Wait up to N seconds (default 30) and print fix summary
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+
+NMEA_SOCK = "/run/devonn-gps.sock"
+RAW_SOCK = "/run/devonn-gps-raw.sock"
+STATUS_JSON = "/run/devonn-gps-status.json"
+
+
+def cmd_status() -> int:
+    if not os.path.exists(STATUS_JSON):
+        print("devonn-gpsd is not running (no status file).")
+        return 1
+    with open(STATUS_JSON, "r", encoding="utf-8") as f:
+        s = json.load(f)
+    print(f"Daemon running : {s.get('running')} (mnld pid={s.get('mnld_pid')})")
+    print(f"GNSS RF active : {s.get('rf_active')} (clients={s.get('clients')}, raw={s.get('raw_clients')})")
+    print(f"Fix valid      : {s.get('fix_valid')} (quality={s.get('fix_quality')})")
+    if s.get("lat") is not None and s.get("lon") is not None:
+        print(f"Position       : {s['lat']}, {s['lon']} (alt={s.get('alt_m')} m)")
+    print(f"Satellites     : used={s.get('satellites_used')}, in_view={s.get('satellites_in_view')}, hdop={s.get('hdop')}")
+    if s.get("crystal_temp_c") is not None:
+        print(f"TCXO temp      : {s['crystal_temp_c']} C")
+    print(f"NMEA sentences : {s.get('nmea_count')} (last UTC={s.get('last_utc')} date={s.get('last_date')})")
+    return 0
+
+
+def stream_socket(sock_path: str, timeout_s=None, stop_on_fix=False) -> int:
+    if not os.path.exists(sock_path):
+        print(f"Socket {sock_path} not found. Is devonn-gps.service running?", file=sys.stderr)
+        return 1
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.settimeout(1.0)
+    buf = b""
+    end_t = time.monotonic() + timeout_s if timeout_s else None
+    count = 0
+    try:
+        while True:
+            if end_t and time.monotonic() >= end_t:
+                break
+            try:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    text = line.decode("ascii", "replace").strip()
+                    if not text:
+                        continue
+                    count += 1
+                    print(text, flush=True)
+                    if stop_on_fix and (text.startswith("$GNGGA") or text.startswith("$GPGGA")):
+                        parts = text.split(",")
+                        if len(parts) > 6 and parts[6] not in ("", "0"):
+                            print("\n3D/2D GNSS fix acquired!", file=sys.stderr)
+                            return 0
+            except socket.timeout:
+                continue
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    finally:
+        s.close()
+    if stop_on_fix:
+        print(f"\nReceived {count} NMEA sentences (no fix yet within {timeout_s}s).", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    sub = sys.argv[1]
+    if sub == "status":
+        return cmd_status()
+    if sub == "monitor":
+        return stream_socket(NMEA_SOCK)
+    if sub == "raw":
+        return stream_socket(RAW_SOCK)
+    if sub == "fix":
+        sec = float(sys.argv[2]) if len(sys.argv) > 2 else 30.0
+        return stream_socket(NMEA_SOCK, timeout_s=sec, stop_on_fix=True)
+    print(f"Unknown command: {sub}\n\n{__doc__.strip()}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""
+devonn-gpsd: GNSS NMEA-0183 daemon for Motorola Moto G Power 5G 2023 (devonn / MT6855).
+
+Mounts Android system_a/vendor_a read-only from the super partition's LP metadata,
+runs MediaTek's stock /vendor/bin/mnld in a minimal chroot via /system/bin/bootstrap/linker64
+with libdevonn_bionic_shim.so, manages GNSS RF power on-demand over mtk_hal2mnl/mtk_mnl2hal,
+and serves sanitized NMEA-0183 sentences on /run/devonn-gps.sock (for Geoclue/gpsd) and
+raw NMEA+PMTK diagnostics on /run/devonn-gps-raw.sock.
+"""
+
+import json
+import os
+import selectors
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+SUPER_DEV = "/dev/disk/by-partlabel/super"
+NVDATA_DEV = "/dev/disk/by-partlabel/nvdata"
+NVCFG_DEV = "/dev/disk/by-partlabel/nvcfg"
+WMT_READY = "/run/devonn-wmt.ready"
+STPGPS_DEV = "/dev/stpgps"
+
+CHROOT_DIR = "/run/devonn-android"
+GPS_STATE_DIR = "/var/lib/devonn-gps"
+SHIM_SRC_CANDIDATES = (
+    "/usr/lib/devonn/libdevonn_bionic_shim.so",
+    "/tmp/libdevonn_bionic_shim.so",
+)
+
+NMEA_SOCK_PATH = "/run/devonn-gps.sock"
+RAW_SOCK_PATH = "/run/devonn-gps-raw.sock"
+STATUS_JSON_PATH = "/run/devonn-gps-status.json"
+
+HAL2MNL_ADDR = b"\x00mtk_hal2mnl".ljust(108, b"\x00")
+MNL2HAL_ADDR = b"\x00mtk_mnl2hal".ljust(108, b"\x00")
+
+HAL2MNL_VER = 1
+CMD_GPS_INIT = 101
+CMD_GPS_START = 102
+CMD_GPS_STOP = 103
+CMD_NMEA_IND = 104
+
+LP_GEOMETRY_MAGIC = 0x616C4467
+LP_HEADER_MAGIC = 0x414C5030
+LP_TARGET_LINEAR = 0
+
+STANDARD_TALKERS = ("$GN", "$GP", "$GL", "$GA", "$GB", "$BD")
+STOP_GRACE_SEC = 5.0
+
+
+def log(msg: str) -> None:
+    print(f"devonn-gpsd: {msg}", file=sys.stderr, flush=True)
+
+
+def run_cmd(args, input_bytes=None, check=True):
+    return subprocess.run(
+        args,
+        input=input_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=check,
+    )
+
+
+def parse_super_partitions(super_path: str):
+    """Parse Android LP metadata from super partition; return dict of name -> [(num_sectors, start_sector)]."""
+    with open(super_path, "rb") as f:
+        f.seek(4096)
+        geom = f.read(64)
+        magic, _sz, _chk, _meta_max, _slots, _lba = struct.unpack("<II32sIII", geom[:52])
+        if magic != LP_GEOMETRY_MAGIC:
+            raise RuntimeError(f"Invalid LP geometry magic 0x{magic:08x} on {super_path}")
+
+        hdr_off = 4096 + 8192
+        f.seek(hdr_off)
+        hdr = f.read(256)
+        hm, _maj, _min, hsz, _hchk, tsz, _tchk = struct.unpack("<IHHI32sI32s", hdr[:80])
+        if hm != LP_HEADER_MAGIC:
+            raise RuntimeError(f"Invalid LP header magic 0x{hm:08x} on {super_path}")
+
+        descs = [struct.unpack("<III", hdr[80 + i * 12 : 80 + (i + 1) * 12]) for i in range(4)]
+        f.seek(hdr_off + hsz)
+        tables = f.read(tsz)
+
+    p_off, p_num, p_esz = descs[0]
+    e_off, e_num, e_esz = descs[1]
+
+    extents = []
+    for i in range(e_num):
+        raw = tables[e_off + i * e_esz : e_off + (i + 1) * e_esz]
+        extents.append(struct.unpack("<QIQI", raw[:24]))
+
+    parts = {}
+    for i in range(p_num):
+        raw = tables[p_off + i * p_esz : p_off + (i + 1) * p_esz]
+        name_b, _attrs, first_ext, num_ext, _grp = struct.unpack("<36sIIII", raw[:52])
+        name = name_b.split(b"\x00", 1)[0].decode("ascii", "replace")
+        part_exts = []
+        for num_sectors, target_type, target_data, _src in extents[first_ext : first_ext + num_ext]:
+            if target_type == LP_TARGET_LINEAR and num_sectors > 0:
+                part_exts.append((num_sectors, target_data))
+        parts[name] = part_exts
+    return parts
+
+
+def ensure_dm_linear(dm_name: str, super_real: str, extents) -> str:
+    dm_path = f"/dev/mapper/{dm_name}"
+    if os.path.exists(dm_path):
+        return dm_path
+
+    # Check if dm target exists in kernel even if /dev/mapper node is missing
+    res = run_cmd(["dmsetup", "info", dm_name], check=False)
+    if res.returncode != 0:
+        lines = []
+        logical = 0
+        for num_sectors, phys_start in extents:
+            lines.append(f"{logical} {num_sectors} linear {super_real} {phys_start}")
+            logical += num_sectors
+        table = ("\n".join(lines) + "\n").encode("ascii")
+        run_cmd(["dmsetup", "create", "--readonly", dm_name], input_bytes=table)
+    run_cmd(["dmsetup", "mknodes", dm_name], check=False)
+    if not os.path.exists(dm_path):
+        run_cmd(["dmsetup", "mknodes"], check=False)
+    if not os.path.exists(dm_path):
+        raise RuntimeError(f"Failed to create device-mapper node {dm_path}")
+    return dm_path
+
+
+def is_mountpoint(path: str) -> bool:
+    if not os.path.exists(path):
+        return False
+    try:
+        real = os.path.realpath(path)
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 5 and fields[4] == real:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def ensure_mount(src: str, dst: str, fstype=None, options=None, bind=False) -> None:
+    if bind and os.path.isfile(src):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not os.path.exists(dst):
+            open(dst, "wb").close()
+    else:
+        os.makedirs(dst, exist_ok=True)
+
+    if is_mountpoint(dst):
+        return
+
+    cmd = ["mount"]
+    if bind:
+        cmd.extend(["--bind", src, dst])
+    else:
+        if fstype:
+            cmd.extend(["-t", fstype])
+        if options:
+            cmd.extend(["-o", options])
+        cmd.extend([src, dst])
+    run_cmd(cmd)
+
+
+def setup_android_chroot() -> None:
+    shim_src = None
+    for cand in SHIM_SRC_CANDIDATES:
+        if os.path.isfile(cand):
+            shim_src = cand
+            break
+    if not shim_src:
+        raise RuntimeError(f"Missing Bionic shim library (checked {SHIM_SRC_CANDIDATES})")
+
+    super_real = os.path.realpath(SUPER_DEV)
+    parts = parse_super_partitions(super_real)
+
+    sys_exts = parts.get("system_a") or parts.get("system_b")
+    ven_exts = parts.get("vendor_a") or parts.get("vendor_b")
+    if not sys_exts or not ven_exts:
+        raise RuntimeError(f"Could not find system/vendor partitions in {SUPER_DEV}: {list(parts)}")
+
+    sys_dm = ensure_dm_linear("devonn_android_sys", super_real, sys_exts)
+    ven_dm = ensure_dm_linear("devonn_android_ven", super_real, ven_exts)
+
+    os.makedirs(CHROOT_DIR, exist_ok=True)
+    os.makedirs(GPS_STATE_DIR, exist_ok=True)
+    os.makedirs(f"{CHROOT_DIR}/tmp", exist_ok=True)
+    os.makedirs(f"{CHROOT_DIR}/dev/socket", exist_ok=True)
+
+    # Android system_a is system-as-root: real /system lives at <sys_mount>/system
+    sys_root = "/run/devonn-android-sysroot"
+    ensure_mount(sys_dm, sys_root, fstype="erofs", options="ro")
+    if os.path.isdir(f"{sys_root}/system/bin"):
+        ensure_mount(f"{sys_root}/system", f"{CHROOT_DIR}/system", bind=True)
+    else:
+        ensure_mount(sys_dm, f"{CHROOT_DIR}/system", fstype="erofs", options="ro")
+    ensure_mount(ven_dm, f"{CHROOT_DIR}/vendor", fstype="erofs", options="ro")
+
+    if os.path.exists(NVDATA_DEV):
+        try:
+            ensure_mount(os.path.realpath(NVDATA_DEV), f"{CHROOT_DIR}/mnt/vendor/nvdata", options="ro")
+        except Exception as e:
+            log(f"optional nvdata mount skipped: {e}")
+    if os.path.exists(NVCFG_DEV):
+        try:
+            ensure_mount(os.path.realpath(NVCFG_DEV), f"{CHROOT_DIR}/mnt/vendor/nvcfg", options="ro")
+        except Exception as e:
+            log(f"optional nvcfg mount skipped: {e}")
+
+    ensure_mount("/dev", f"{CHROOT_DIR}/dev", bind=True)
+    ensure_mount("/proc", f"{CHROOT_DIR}/proc", bind=True)
+    ensure_mount("/sys", f"{CHROOT_DIR}/sys", bind=True)
+    ensure_mount(GPS_STATE_DIR, f"{CHROOT_DIR}/data/vendor/gps", bind=True)
+    ensure_mount(shim_src, f"{CHROOT_DIR}/libdevonn_bionic_shim.so", bind=True)
+
+    # Ensure /etc symlink inside chroot if mnld reads /etc/gps.conf
+    etc_link = f"{CHROOT_DIR}/etc"
+    if not os.path.lexists(etc_link):
+        os.symlink("/system/etc", etc_link)
+
+    log(f"Android RO runtime ready at {CHROOT_DIR} (shim={shim_src})")
+
+
+def nmea_checksum(body: str) -> str:
+    cs = 0
+    for ch in body.encode("ascii", "ignore"):
+        cs ^= ch
+    return f"{cs:02X}"
+
+
+def sanitize_nmea(line: str):
+    """
+    Validate and sanitize an NMEA sentence.
+    Returns (is_standard_nmea, sanitized_line_without_crlf).
+    Replaces MediaTek's no-fix sentinel 8960.0000,N,00000.0000,E with empty fields.
+    """
+    line = line.strip()
+    if not line.startswith("$"):
+        return False, None
+
+    if line.startswith("$GNACCURACY"):
+        return False, line
+
+    is_std = line.startswith(STANDARD_TALKERS)
+    if not is_std:
+        return False, line
+
+    if "8960.0000" in line:
+        body = line[1:].split("*", 1)[0]
+        parts = body.split(",")
+        sentence_type = parts[0][2:] if len(parts[0]) >= 5 else ""
+        changed = False
+        if sentence_type == "GGA" and len(parts) >= 7 and parts[2] == "8960.0000":
+            parts[2] = ""
+            parts[3] = ""
+            parts[4] = ""
+            parts[5] = ""
+            changed = True
+        elif sentence_type == "RMC" and len(parts) >= 7 and parts[3] == "8960.0000":
+            parts[3] = ""
+            parts[4] = ""
+            parts[5] = ""
+            parts[6] = ""
+            changed = True
+        elif sentence_type == "GLL" and len(parts) >= 5 and parts[1] == "8960.0000":
+            parts[1] = ""
+            parts[2] = ""
+            parts[3] = ""
+            parts[4] = ""
+            changed = True
+        if changed:
+            new_body = ",".join(parts)
+            line = f"${new_body}*{nmea_checksum(new_body)}"
+
+    return True, line
+
+
+def dm_to_deg(val: str, hemi: str):
+    if not val or not hemi:
+        return None
+    try:
+        dot = val.index(".")
+        deg_len = dot - 2
+        deg = float(val[:deg_len])
+        mins = float(val[deg_len:])
+        res = deg + mins / 60.0
+        if hemi in ("S", "W"):
+            res = -res
+        return round(res, 7)
+    except Exception:
+        return None
+
+
+class DevonnGpsd:
+    def __init__(self) -> None:
+        self.running = True
+        self.sel = selectors.DefaultSelector()
+        self.mnl_sock = None
+        self.nmea_srv = None
+        self.raw_srv = None
+        self.nmea_clients = set()
+        self.raw_clients = set()
+        self.mnld_proc = None
+        self.rf_active = False
+        self.stop_deadline = None
+        self.last_status_write = 0.0
+        self.status = {
+            "running": True,
+            "mnld_pid": None,
+            "rf_active": False,
+            "clients": 0,
+            "raw_clients": 0,
+            "fix_valid": False,
+            "fix_quality": 0,
+            "lat": None,
+            "lon": None,
+            "alt_m": None,
+            "speed_knots": None,
+            "satellites_used": 0,
+            "satellites_in_view": 0,
+            "hdop": None,
+            "crystal_temp_c": None,
+            "last_utc": None,
+            "last_date": None,
+            "nmea_count": 0,
+            "last_nmea_ts": None,
+        }
+
+    def wait_for_connsys(self, timeout_s: float = 60.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while self.running and time.monotonic() < deadline:
+            if os.path.exists(WMT_READY) and os.path.exists(STPGPS_DEV):
+                return
+            time.sleep(0.5)
+        if not os.path.exists(STPGPS_DEV):
+            raise RuntimeError(f"{STPGPS_DEV} did not appear within {timeout_s}s")
+
+    def bind_sockets(self) -> None:
+        # Abstract mnl2hal datagram socket (must be bound before mnld starts)
+        self.mnl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.mnl_sock.bind(MNL2HAL_ADDR)
+        self.mnl_sock.setblocking(False)
+        self.sel.register(self.mnl_sock, selectors.EVENT_READ, ("mnl", None))
+
+        for path, tag in ((NMEA_SOCK_PATH, "srv_nmea"), (RAW_SOCK_PATH, "srv_raw")):
+            if os.path.exists(path):
+                os.unlink(path)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(path)
+            os.chmod(path, 0o666)
+            srv.listen(16)
+            srv.setblocking(False)
+            self.sel.register(srv, selectors.EVENT_READ, (tag, None))
+            if tag == "srv_nmea":
+                self.nmea_srv = srv
+            else:
+                self.raw_srv = srv
+
+    def start_mnld(self) -> None:
+        env = {
+            "PATH": "/vendor/bin:/system/bin",
+            "LD_LIBRARY_PATH": "/vendor/lib64:/vendor/lib64/hw:/system/lib64/bootstrap:/system/lib64",
+            "LD_PRELOAD": "/libdevonn_bionic_shim.so",
+        }
+        chroot_bin = shutil.which("chroot") or "/usr/sbin/chroot"
+        cmd = [
+            chroot_bin,
+            CHROOT_DIR,
+            "/system/bin/bootstrap/linker64",
+            "/vendor/bin/mnld",
+        ]
+        log("Starting MediaTek mnld in read-only Android chroot")
+        self.mnld_proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.status["mnld_pid"] = self.mnld_proc.pid
+
+        # Wait until mnld binds \0mtk_hal2mnl and send HAL2MNL_GPS_INIT
+        init_pkt = struct.pack("<ii", HAL2MNL_VER, CMD_GPS_INIT)
+        deadline = time.monotonic() + 15.0
+        while self.running and time.monotonic() < deadline:
+            if self.mnld_proc.poll() is not None:
+                raise RuntimeError(f"mnld exited prematurely with code {self.mnld_proc.returncode}")
+            if self.send_hal2mnl(init_pkt, quiet=True):
+                log(f"mnld initialized (pid={self.mnld_proc.pid})")
+                return
+            time.sleep(0.25)
+        raise RuntimeError("Timed out waiting for mnld to bind mtk_hal2mnl")
+
+    def send_hal2mnl(self, payload: bytes, quiet: bool = False) -> bool:
+        try:
+            self.mnl_sock.sendto(payload, HAL2MNL_ADDR)
+            return True
+        except OSError as e:
+            if not quiet:
+                log(f"sendto mtk_hal2mnl failed: {e}")
+            return False
+
+    def set_rf_active(self, active: bool) -> None:
+        if active == self.rf_active:
+            return
+        if active:
+            pkt = struct.pack("<iif", HAL2MNL_VER, CMD_GPS_START, 1.4)
+            if self.send_hal2mnl(pkt):
+                self.rf_active = True
+                self.status["rf_active"] = True
+                log("GNSS RF started (client connected)")
+        else:
+            pkt = struct.pack("<ii", HAL2MNL_VER, CMD_GPS_STOP)
+            self.send_hal2mnl(pkt)
+            self.rf_active = False
+            self.status["rf_active"] = False
+            log("GNSS RF stopped (idle)")
+        self.write_status(force=True)
+
+    def update_power_state(self) -> None:
+        total = len(self.nmea_clients) + len(self.raw_clients)
+        self.status["clients"] = len(self.nmea_clients)
+        self.status["raw_clients"] = len(self.raw_clients)
+        if total > 0:
+            self.stop_deadline = None
+            if not self.rf_active:
+                self.set_rf_active(True)
+        else:
+            if self.rf_active and self.stop_deadline is None:
+                self.stop_deadline = time.monotonic() + STOP_GRACE_SEC
+
+    def update_telemetry(self, line: str) -> None:
+        body = line[1:].split("*", 1)[0]
+        parts = body.split(",")
+        tag = parts[0]
+
+        if tag.endswith("GGA") and len(parts) >= 10:
+            self.status["last_utc"] = parts[1] or self.status["last_utc"]
+            try:
+                q = int(parts[6]) if parts[6] else 0
+            except ValueError:
+                q = 0
+            self.status["fix_quality"] = q
+            self.status["fix_valid"] = q > 0
+            if q > 0:
+                self.status["lat"] = dm_to_deg(parts[2], parts[3])
+                self.status["lon"] = dm_to_deg(parts[4], parts[5])
+                try:
+                    self.status["alt_m"] = float(parts[9]) if parts[9] else None
+                except ValueError:
+                    pass
+            try:
+                self.status["satellites_used"] = int(parts[7]) if parts[7] else 0
+            except ValueError:
+                pass
+            try:
+                self.status["hdop"] = float(parts[8]) if parts[8] else None
+            except ValueError:
+                pass
+        elif tag.endswith("RMC") and len(parts) >= 10:
+            self.status["last_utc"] = parts[1] or self.status["last_utc"]
+            self.status["last_date"] = parts[9] or self.status["last_date"]
+            valid = parts[2] == "A"
+            self.status["fix_valid"] = valid
+            if valid:
+                self.status["lat"] = dm_to_deg(parts[3], parts[4])
+                self.status["lon"] = dm_to_deg(parts[5], parts[6])
+                try:
+                    self.status["speed_knots"] = float(parts[7]) if parts[7] else 0.0
+                except ValueError:
+                    pass
+        elif tag.endswith("GSV") and len(parts) >= 4:
+            try:
+                self.status["satellites_in_view"] = int(parts[3]) if parts[3] else 0
+            except ValueError:
+                pass
+        elif tag == "PMTKTSX1" and len(parts) >= 5:
+            try:
+                self.status["crystal_temp_c"] = round(float(parts[4]), 2)
+            except ValueError:
+                pass
+
+    def broadcast(self, clients: set, data: bytes) -> None:
+        dead = []
+        for c in list(clients):
+            try:
+                c.sendall(data)
+            except BlockingIOError:
+                # Drop slow reader frame rather than stalling daemon
+                pass
+            except OSError:
+                dead.append(c)
+        for c in dead:
+            self.drop_client(c)
+
+    def drop_client(self, conn: socket.socket) -> None:
+        try:
+            self.sel.unregister(conn)
+        except Exception:
+            pass
+        self.nmea_clients.discard(conn)
+        self.raw_clients.discard(conn)
+        try:
+            conn.close()
+        except OSError:
+            pass
+        self.update_power_state()
+
+    def handle_mnl_packet(self) -> None:
+        try:
+            pkt = self.mnl_sock.recv(8192)
+        except OSError:
+            return
+        if len(pkt) < 8:
+            return
+        ver, cmd = struct.unpack("<ii", pkt[:8])
+        if ver != HAL2MNL_VER or cmd != CMD_NMEA_IND:
+            return
+
+        # Extract NMEA text after header/timestamp
+        idx = pkt.find(b"$", 8)
+        if idx < 0:
+            return
+        raw_text = pkt[idx:].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        for raw_line in raw_text.splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line.startswith("$"):
+                continue
+            is_std, clean = sanitize_nmea(raw_line)
+            if not clean:
+                continue
+            self.status["nmea_count"] += 1
+            self.status["last_nmea_ts"] = round(time.time(), 2)
+            self.update_telemetry(clean)
+
+            if self.raw_clients:
+                self.broadcast(self.raw_clients, (raw_line + "\r\n").encode("ascii"))
+            if is_std and self.nmea_clients:
+                self.broadcast(self.nmea_clients, (clean + "\r\n").encode("ascii"))
+
+    def write_status(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self.last_status_write) < 1.0:
+            return
+        self.last_status_write = now
+        tmp = STATUS_JSON_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.status, f)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, STATUS_JSON_PATH)
+        except OSError:
+            pass
+
+    def handle_signal(self, signum, _frame) -> None:
+        log(f"Received signal {signum}, shutting down")
+        self.running = False
+
+    def run(self) -> None:
+        signal.signal(signal.SIGTERM, self.handle_signal)
+        signal.signal(signal.SIGINT, self.handle_signal)
+
+        self.wait_for_connsys()
+        setup_android_chroot()
+        self.bind_sockets()
+        self.start_mnld()
+        self.write_status(force=True)
+
+        try:
+            while self.running:
+                if self.mnld_proc and self.mnld_proc.poll() is not None:
+                    log(f"mnld exited with code {self.mnld_proc.returncode}, restarting in 2s")
+                    self.rf_active = False
+                    self.status["rf_active"] = False
+                    self.status["mnld_pid"] = None
+                    self.write_status(force=True)
+                    time.sleep(2.0)
+                    if not self.running:
+                        break
+                    self.start_mnld()
+                    if self.nmea_clients or self.raw_clients:
+                        self.set_rf_active(True)
+
+                if self.stop_deadline is not None and time.monotonic() >= self.stop_deadline:
+                    self.stop_deadline = None
+                    if not self.nmea_clients and not self.raw_clients:
+                        self.set_rf_active(False)
+
+                events = self.sel.select(timeout=0.5)
+                for key, _mask in events:
+                    kind, _ = key.data
+                    if kind == "mnl":
+                        self.handle_mnl_packet()
+                    elif kind in ("srv_nmea", "srv_raw"):
+                        try:
+                            conn, _ = key.fileobj.accept()
+                            conn.setblocking(False)
+                            if kind == "srv_nmea":
+                                self.nmea_clients.add(conn)
+                            else:
+                                self.raw_clients.add(conn)
+                            self.sel.register(conn, selectors.EVENT_READ, ("client", None))
+                            self.update_power_state()
+                        except OSError:
+                            pass
+                    elif kind == "client":
+                        conn = key.fileobj
+                        try:
+                            data = conn.recv(256)
+                            if not data:
+                                self.drop_client(conn)
+                        except OSError:
+                            self.drop_client(conn)
+
+                self.write_status()
+        finally:
+            self.cleanup()
+
+    def cleanup(self) -> None:
+        if self.rf_active:
+            try:
+                self.set_rf_active(False)
+                time.sleep(0.2)
+            except Exception:
+                pass
+        for c in list(self.nmea_clients | self.raw_clients):
+            self.drop_client(c)
+        if self.mnld_proc and self.mnld_proc.poll() is None:
+            self.mnld_proc.terminate()
+            try:
+                self.mnld_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.mnld_proc.kill()
+        for path in (NMEA_SOCK_PATH, RAW_SOCK_PATH):
+            try:
+                if os.path.exists(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        self.status["running"] = False
+        self.status["rf_active"] = False
+        self.status["mnld_pid"] = None
+        self.write_status(force=True)
+
+
+if __name__ == "__main__":
+    try:
+        DevonnGpsd().run()
+    except Exception as exc:
+        log(f"fatal: {exc}")
+        sys.exit(1)

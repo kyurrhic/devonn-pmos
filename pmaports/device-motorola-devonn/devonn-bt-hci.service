@@ -1,0 +1,15 @@
+[Unit]
+Description=Motorola devonn MediaTek ConnSys Bluetooth H4 HCI Bridge
+After=devonn-wmt.service
+Requires=devonn-wmt.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/devonn-bt-hci
+ExecStartPost=-/bin/sh -c 'sleep 2; /usr/sbin/rfkill unblock bluetooth 2>/dev/null; /usr/bin/bluetoothctl power on >/dev/null 2>&1 || true'
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

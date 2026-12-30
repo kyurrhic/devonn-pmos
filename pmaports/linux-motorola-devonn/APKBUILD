@@ -1,0 +1,50 @@
+maintainer="Nura devonn port <devonn@nura.eco>"
+pkgname=linux-motorola-devonn
+pkgver=5.10.218
+pkgrel=1
+pkgdesc="Motorola Moto G Power 5G 2023 (devonn) KMI-compatible GKI 5.10.218 kernel"
+arch="aarch64"
+_flavor="motorola-devonn"
+_krel="5.10.218-android12-9-nura"
+url="https://android.googlesource.com/kernel/common"
+license="GPL-2.0-only"
+options="!strip !check !tracedeps pmb:cross-native"
+makedepends="kmod"
+source="
+	vmlinuz-devonn
+	mt6855-motorola-devonn.dtb
+	devonn-vendor-modules.tar.gz
+	config-motorola-devonn.aarch64
+	kernel.release
+	modules.builtin
+	modules.builtin.modinfo
+"
+
+package() {
+	install -Dm644 "$srcdir"/vmlinuz-devonn \
+		"$pkgdir"/boot/vmlinuz
+	install -Dm644 "$srcdir"/mt6855-motorola-devonn.dtb \
+		"$pkgdir"/boot/dtbs/mediatek/mt6855-motorola-devonn.dtb
+	install -Dm644 "$srcdir"/kernel.release \
+		"$pkgdir"/usr/share/kernel/$_flavor/kernel.release
+
+	local moddir="$pkgdir/usr/lib/modules/$_krel"
+	mkdir -p "$moddir/extra"
+	cp -a "$srcdir"/*.ko "$moddir/extra/"
+	install -Dm644 "$srcdir"/modules.builtin "$moddir/modules.builtin"
+	install -Dm644 "$srcdir"/modules.builtin.modinfo "$moddir/modules.builtin.modinfo"
+	: > "$moddir/modules.order"
+
+	# Generate modules.dep, modules.alias, modules.symbols for postmarketos-mkinitfs and modprobe
+	depmod -b "$pkgdir/usr" "$_krel"
+}
+
+sha512sums="
+bb2fd4af55339a8f26a9c2744d964a089bc82001c673f10c720a67c443259fad2a0cf139e9405f898c3776cabe641dae5e34fc2c99bfe681a8cadee82f0d5246  vmlinuz-devonn
+1829152db1f7f088fac9d717eac8a740741f019b8d9cad64cc2729d6b30aa3980df9ceb8fbb0653c36d430013cbba60784125927f3c1d25784c7db267ef5c3ac  mt6855-motorola-devonn.dtb
+e0e7446fd130e765b0ec0bce6692f1469bb9e4a5658f3ebd9815cac0a46a0ec67ab7e896f70eb9d0ca5e276eede7cec465429d2658b45fc2b9990bb56622cf86  devonn-vendor-modules.tar.gz
+fa04b664975808e834dc2152fb7e0c221c73046ba1b5f299064f14af327cc91bd17f07a6e30fab5e45592c8ebf24ac626b49f56fedc865590247639f4b927237  config-motorola-devonn.aarch64
+fa8c810c1918e3e2d9318bee33d3cc8d2e813d662af39ead3b3eee924edae41536151eba913c3e1c94e35eb99b839cfea5fd50c1456d52b12288e7c766c02993  kernel.release
+a9fd0ee9bb222c7298a7294bab09f092cb05576298542d044d998f93b4797b78bd61530de3bd5fcf41906917c986e95c7ab449df4269524678067a7b2e572af8  modules.builtin
+8fbd727303b15748afefa25a1a6955e14ba50825d67fd588ef26cce6d5ab542ce3620636d078720ed426cf1b193accf1fa516c444e4ed110fda333365b860d01  modules.builtin.modinfo
+"

@@ -1,0 +1,3 @@
+/usr/lib/modprobe.d/devonn-blacklist.conf
+/usr/share/devonn/initfs-modprobe.conf:/etc/modprobe.d/00-devonn-initfs.conf
+/usr/lib/firmware/ICNL9922.bin

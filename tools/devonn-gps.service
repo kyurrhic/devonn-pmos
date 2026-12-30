@@ -1,0 +1,14 @@
+[Unit]
+Description=Motorola devonn MediaTek GNSS (mnld) NMEA-0183 Daemon
+After=local-fs.target devonn-wmt.service
+Wants=devonn-wmt.service
+Before=geoclue.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/devonn-gpsd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

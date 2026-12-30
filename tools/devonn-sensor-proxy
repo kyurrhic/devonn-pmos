@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""
+devonn-sensor-proxy: D-Bus net.hadess.SensorProxy bridge for MediaTek SCP (/dev/hf_manager)
+Exposes Accelerometer (bmi3xy), Ambient Light (tmd2755x12_als), Proximity (tmd2755x12_ps),
+Magnetometer/Compass (qmc6308), and Barometer (bmp580) to KDE Plasma Mobile / KWin / PowerDevil.
+"""
+import fcntl
+import math
+import os
+import struct
+from gi.repository import Gio, GLib
+
+SENSOR_ACCELEROMETER = 1
+SENSOR_MAGNETIC_FIELD = 2
+SENSOR_LIGHT = 5
+SENSOR_PRESSURE = 6
+SENSOR_PROXIMITY = 8
+
+HF_DISABLE = 0
+HF_ENABLE = 1
+
+# _IOWR('a', 6, struct ioctl_packet) where sizeof(ioctl_packet) == 68
+HF_MANAGER_REQUEST_SENSOR_INFO = 0xC0446106
+
+INTROSPECTION_XML = """
+<node>
+  <interface name="net.hadess.SensorProxy">
+    <property name="HasAccelerometer" type="b" access="read"/>
+    <property name="AccelerometerOrientation" type="s" access="read"/>
+    <property name="HasAmbientLight" type="b" access="read"/>
+    <property name="LightLevelUnit" type="s" access="read"/>
+    <property name="LightLevel" type="d" access="read"/>
+    <property name="HasProximity" type="b" access="read"/>
+    <property name="ProximityNear" type="b" access="read"/>
+    <property name="BarometerPressureHPa" type="d" access="read"/>
+    <method name="ClaimAccelerometer"/>
+    <method name="ReleaseAccelerometer"/>
+    <method name="ClaimLight"/>
+    <method name="ReleaseLight"/>
+    <method name="ClaimProximity"/>
+    <method name="ReleaseProximity"/>
+  </interface>
+  <interface name="net.hadess.SensorProxy.Compass">
+    <property name="HasCompass" type="b" access="read"/>
+    <property name="CompassHeading" type="d" access="read"/>
+    <method name="ClaimCompass"/>
+    <method name="ReleaseCompass"/>
+  </interface>
+</node>
+"""
+
+
+class DevonnSensorProxy:
+    def __init__(self):
+        self.fd = os.open("/dev/hf_manager", os.O_RDWR | os.O_NONBLOCK)
+        self.gains = {}
+        self.present = set()
+        for stype in (
+            SENSOR_ACCELEROMETER,
+            SENSOR_MAGNETIC_FIELD,
+            SENSOR_LIGHT,
+            SENSOR_PRESSURE,
+            SENSOR_PROXIMITY,
+        ):
+            buf = bytearray(68)
+            buf[0] = stype
+            try:
+                fcntl.ioctl(self.fd, HF_MANAGER_REQUEST_SENSOR_INFO, buf, True)
+                _, gain = struct.unpack_from("<4sI", buf, 4)
+                self.gains[stype] = float(gain if gain else 1)
+                self.present.add(stype)
+            except OSError:
+                pass
+
+        self.orientation = "normal"
+        self.light_level = 0.0
+        self.proximity_near = False
+        self.compass_heading = 0.0
+        self.pressure_hpa = 1013.25
+
+        self.claims = {
+            "accel": {},
+            "light": {},
+            "prox": {},
+            "compass": {},
+        }
+        self.conn = None
+        self.watch_ids = {}
+
+        # Enable barometer briefly / keep light+accel+prox responsive when claimed
+        if SENSOR_PRESSURE in self.present:
+            self._set_sensor(SENSOR_PRESSURE, True, 1000_000_000)
+
+        chan = GLib.IOChannel.unix_new(self.fd)
+        chan.set_encoding(None)
+        chan.set_buffered(False)
+        GLib.io_add_watch(chan, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self._on_fd_event)
+
+    def _set_sensor(self, stype, enable, delay_ns=200_000_000):
+        if stype not in self.present:
+            return
+        # struct hf_manager_cmd: uint8 sensor_type, uint8 action_flags, uint8 length, uint8 pad, int8 data[48]
+        batch = struct.pack("<qq", delay_ns, 0)
+        data = batch + b"\x00" * (48 - len(batch))
+        cmd = struct.pack("<BBBB", stype, HF_ENABLE if enable else HF_DISABLE, 16, 0) + data
+        try:
+            os.write(self.fd, cmd)
+        except OSError:
+            pass
+
+    def _emit_props(self, iface, changed, path="/net/hadess/SensorProxy"):
+        if not self.conn:
+            return
+        variant = GLib.Variant("(sa{sv}as)", (iface, changed, []))
+        self.conn.emit_signal(
+            None,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            variant,
+        )
+
+    def _on_fd_event(self, fd, condition):
+        while True:
+            try:
+                raw = os.read(self.fd, 76)
+                if len(raw) < 76:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+            _ts, stype, _acc, _act, _pad = struct.unpack_from("<qBBBB", raw, 0)
+            w0, w1, w2 = struct.unpack_from("<iii", raw, 12)
+            g = self.gains.get(stype, 1.0)
+
+            if stype == SENSOR_ACCELEROMETER:
+                ax, ay, az = w0 / g, w1 / g, w2 / g
+                planar = math.hypot(ax, ay)
+                if planar >= 3.5:
+                    if abs(ay) >= abs(ax):
+                        new_ori = "normal" if ay >= 0 else "bottom-up"
+                    else:
+                        new_ori = "right-up" if ax >= 0 else "left-up"
+                    if new_ori != self.orientation:
+                        self.orientation = new_ori
+                        self._emit_props(
+                            "net.hadess.SensorProxy",
+                            {"AccelerometerOrientation": GLib.Variant("s", self.orientation)},
+                        )
+            elif stype == SENSOR_LIGHT:
+                lux = round(max(0.0, w0 / g), 1)
+                if abs(lux - self.light_level) >= 1.0:
+                    self.light_level = lux
+                    self._emit_props(
+                        "net.hadess.SensorProxy",
+                        {"LightLevel": GLib.Variant("d", self.light_level)},
+                    )
+            elif stype == SENSOR_PROXIMITY:
+                near = (w0 / g) < 2.5
+                if near != self.proximity_near:
+                    self.proximity_near = near
+                    self._emit_props(
+                        "net.hadess.SensorProxy",
+                        {"ProximityNear": GLib.Variant("b", self.proximity_near)},
+                    )
+            elif stype == SENSOR_MAGNETIC_FIELD:
+                mx, my = w0 / g, w1 / g
+                heading = round((math.degrees(math.atan2(-mx, my)) + 360.0) % 360.0, 1)
+                if abs(heading - self.compass_heading) >= 1.0:
+                    self.compass_heading = heading
+                    self._emit_props(
+                        "net.hadess.SensorProxy.Compass",
+                        {"CompassHeading": GLib.Variant("d", self.compass_heading)},
+                        path="/net/hadess/SensorProxy/Compass",
+                    )
+                    self._emit_props(
+                        "net.hadess.SensorProxy.Compass",
+                        {"CompassHeading": GLib.Variant("d", self.compass_heading)},
+                        path="/net/hadess/SensorProxy",
+                    )
+            elif stype == SENSOR_PRESSURE:
+                hpa = round(w0 / g, 2)
+                if abs(hpa - self.pressure_hpa) >= 0.05:
+                    self.pressure_hpa = hpa
+                    self._emit_props(
+                        "net.hadess.SensorProxy",
+                        {"BarometerPressureHPa": GLib.Variant("d", self.pressure_hpa)},
+                    )
+        return True
+
+    def _claim(self, bucket, stype, sender):
+        was_empty = len(self.claims[bucket]) == 0
+        self.claims[bucket][sender] = True
+        if sender not in self.watch_ids and self.conn:
+            self.watch_ids[sender] = Gio.bus_watch_name_on_connection(
+                self.conn,
+                sender,
+                Gio.BusNameWatcherFlags.NONE,
+                None,
+                self._on_client_vanished,
+            )
+        if was_empty:
+            self._set_sensor(stype, True)
+
+    def _release(self, bucket, stype, sender):
+        self.claims[bucket].pop(sender, None)
+        if len(self.claims[bucket]) == 0:
+            self._set_sensor(stype, False)
+
+    def _on_client_vanished(self, _conn, name):
+        wid = self.watch_ids.pop(name, None)
+        if wid:
+            Gio.bus_unwatch_name(wid)
+        for bucket, stype in (
+            ("accel", SENSOR_ACCELEROMETER),
+            ("light", SENSOR_LIGHT),
+            ("prox", SENSOR_PROXIMITY),
+            ("compass", SENSOR_MAGNETIC_FIELD),
+        ):
+            if name in self.claims[bucket]:
+                self._release(bucket, stype, name)
+
+    def on_method_call(self, _conn, sender, _path, _iface, method, _params, invocation):
+        if method == "ClaimAccelerometer":
+            self._claim("accel", SENSOR_ACCELEROMETER, sender)
+        elif method == "ReleaseAccelerometer":
+            self._release("accel", SENSOR_ACCELEROMETER, sender)
+        elif method == "ClaimLight":
+            self._claim("light", SENSOR_LIGHT, sender)
+        elif method == "ReleaseLight":
+            self._release("light", SENSOR_LIGHT, sender)
+        elif method == "ClaimProximity":
+            self._claim("prox", SENSOR_PROXIMITY, sender)
+        elif method == "ReleaseProximity":
+            self._release("prox", SENSOR_PROXIMITY, sender)
+        elif method == "ClaimCompass":
+            self._claim("compass", SENSOR_MAGNETIC_FIELD, sender)
+        elif method == "ReleaseCompass":
+            self._release("compass", SENSOR_MAGNETIC_FIELD, sender)
+        else:
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
+            return
+        invocation.return_value(None)
+
+    def on_get_property(self, _conn, _sender, _path, _iface, prop):
+        props = {
+            "HasAccelerometer": GLib.Variant("b", SENSOR_ACCELEROMETER in self.present),
+            "AccelerometerOrientation": GLib.Variant("s", self.orientation),
+            "HasAmbientLight": GLib.Variant("b", SENSOR_LIGHT in self.present),
+            "LightLevelUnit": GLib.Variant("s", "lux"),
+            "LightLevel": GLib.Variant("d", self.light_level),
+            "HasProximity": GLib.Variant("b", SENSOR_PROXIMITY in self.present),
+            "ProximityNear": GLib.Variant("b", self.proximity_near),
+            "BarometerPressureHPa": GLib.Variant("d", self.pressure_hpa),
+            "HasCompass": GLib.Variant("b", SENSOR_MAGNETIC_FIELD in self.present),
+            "CompassHeading": GLib.Variant("d", self.compass_heading),
+        }
+        return props.get(prop)
+
+    def on_bus_acquired(self, conn, _name):
+        self.conn = conn
+        node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        for iface_info in node_info.interfaces:
+            conn.register_object(
+                "/net/hadess/SensorProxy",
+                iface_info,
+                self.on_method_call,
+                self.on_get_property,
+                None,
+            )
+            if iface_info.name == "net.hadess.SensorProxy.Compass":
+                conn.register_object(
+                    "/net/hadess/SensorProxy/Compass",
+                    iface_info,
+                    self.on_method_call,
+                    self.on_get_property,
+                    None,
+                )
+
+
+def main():
+    proxy = DevonnSensorProxy()
+    Gio.bus_own_name(
+        Gio.BusType.SYSTEM,
+        "net.hadess.SensorProxy",
+        Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+        proxy.on_bus_acquired,
+        None,
+        None,
+    )
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

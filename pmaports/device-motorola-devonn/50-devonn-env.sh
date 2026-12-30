@@ -1,0 +1,4 @@
+export KWIN_DRM_DEVICES=/dev/dri/card0
+export KWIN_DRM_USE_MODIFIERS=0
+export WLR_RENDERER_ALLOW_SOFTWARE=1
+export GSK_RENDERER=cairo

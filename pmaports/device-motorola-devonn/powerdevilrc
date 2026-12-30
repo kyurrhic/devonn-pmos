@@ -1,0 +1,11 @@
+[AC][Display]
+DimDisplayWhenIdle=true
+TurnOffDisplayWhenIdle=false
+
+[Battery][Display]
+DimDisplayWhenIdle=true
+TurnOffDisplayWhenIdle=false
+
+[LowBattery][Display]
+DimDisplayWhenIdle=true
+TurnOffDisplayWhenIdle=false
